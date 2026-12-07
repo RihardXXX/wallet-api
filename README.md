@@ -638,8 +638,10 @@ the accounts of Alice, Bob and Charlie and can be run repeatedly
 
 ## Repository
 
-Created from `hopeinframeworks/template-319` with GitHub's "Use this
-template" (`gh repo create --template`), not as a fork. GitHub's API for
-creating a repository from a template has no hash algorithm parameter, so
-this repository uses SHA-1 object ids; SHA-256 can only be chosen when
-creating an empty repository.
+Created from `hopeinframeworks/template-319` with "Use this template", not
+as a fork, with the SHA-256 hash algorithm (public preview on GitHub). The
+template itself is a SHA-256 repository, and Git cannot move objects between
+repositories with different hash algorithms. The REST endpoint behind
+`gh repo create --template` has no hash algorithm parameter: a repository
+created that way gets SHA-1 and is never filled from this template, so the
+algorithm was chosen in the web form.
