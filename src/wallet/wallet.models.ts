@@ -93,3 +93,29 @@ export class MonthlyStats {
   count!: number;
 }
 
+@ObjectType('Transaction', { description: 'A ledger entry' })
+export class LedgerTransaction {
+  @Field(() => Int)
+  id!: number;
+
+  @Field(() => Int, {
+    nullable: true,
+    description: 'Debited account; null for a deposit',
+  })
+  accountFromId!: number | null;
+
+  @Field(() => Int, {
+    nullable: true,
+    description: 'Credited account; null for a withdrawal',
+  })
+  accountToId!: number | null;
+
+  @Field(() => MoneyScalar, { description: 'Always positive' })
+  amount!: string;
+
+  @Field(() => TransactionStatus)
+  status!: TransactionStatus;
+
+  @Field(() => GraphQLISODateTime)
+  createdAt!: Date;
+}
