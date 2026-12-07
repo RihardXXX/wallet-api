@@ -40,9 +40,9 @@ model Transaction {
   parentId       Int?              @map("parent_id")
   idempotencyKey String?           @unique @map("idempotency_key")
   createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
-  accountFrom    Account?          @relation("from", fields: [accountFromId], references: [id])
-  accountTo      Account?          @relation("to", fields: [accountToId], references: [id])
-  parent         Transaction?      @relation("parent", fields: [parentId], references: [id])
+  accountFrom    Account?          @relation("from", fields: [accountFromId], references: [id], onDelete: Restrict)
+  accountTo      Account?          @relation("to", fields: [accountToId], references: [id], onDelete: Restrict)
+  parent         Transaction?      @relation("parent", fields: [parentId], references: [id], onDelete: Restrict)
   children       Transaction[]     @relation("parent")
 
   @@index([accountFromId])
