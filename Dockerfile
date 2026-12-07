@@ -4,12 +4,13 @@
 ARG NODE_IMAGE=node:24-alpine
 
 # All dependencies: compiler, Prisma CLI. postinstall runs `prisma generate`,
-# so the schema has to be in place before `npm ci`.
+# so the schema has to be in place before `npm ci`. Migrations are copied
+# later, only where they are used, so a new migration keeps this layer cached.
 FROM ${NODE_IMAGE} AS deps
 WORKDIR /app
 COPY package.json package-lock.json prisma.config.ts ./
-COPY prisma ./prisma
-RUN npm ci
+COPY prisma/schema.prisma ./prisma/
+RUN --mount=type=cache,target=/root/.npm npm ci
 
 FROM deps AS build
 COPY tsconfig.json tsconfig.build.json nest-cli.json ./
@@ -20,6 +21,7 @@ RUN npm run build
 # that carries the Prisma CLI; the app replicas never touch the schema.
 FROM deps AS migrate
 ENV NODE_ENV=production
+COPY prisma/migrations ./prisma/migrations
 USER node
 CMD ["node_modules/.bin/prisma", "migrate", "deploy"]
 
@@ -31,9 +33,8 @@ CMD ["node_modules/.bin/prisma", "migrate", "deploy"]
 FROM ${NODE_IMAGE} AS prod-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm pkg delete devDependencies \
- && npm install --omit=dev --ignore-scripts --no-audit --no-fund \
- && npm cache clean --force
+RUN --mount=type=cache,target=/root/.npm npm pkg delete devDependencies \
+ && npm install --omit=dev --ignore-scripts --no-audit --no-fund
 
 FROM ${NODE_IMAGE} AS runtime
 ENV NODE_ENV=production
