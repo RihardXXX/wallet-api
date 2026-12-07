@@ -22,8 +22,11 @@ interface Posting {
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
 
-/** Postgres SQLSTATE for lock_timeout. */
-const LOCK_NOT_AVAILABLE = '55P03';
+/** SQLSTATEs of lock_timeout and statement_timeout. */
+const RETRYABLE_SQL_STATES = new Set(['55P03', '57014']);
+
+/** Prisma: interactive transaction timed out or never started; write conflict or deadlock. */
+const RETRYABLE_PRISMA_CODES = new Set(['P2028', 'P2034']);
 
 @Injectable()
 export class LedgerService {
@@ -80,12 +83,18 @@ export class LedgerService {
     try {
       const row = await this.prisma.$transaction(
         (tx) => this.postLocked(tx, posting),
-        { maxWait: 5_000, timeout: 15_000 },
+        {
+          // Set explicitly: the reasoning below relies on every statement
+          // taking a fresh snapshot, whatever the server default is.
+          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+          maxWait: 5_000,
+          timeout: 15_000,
+        },
       );
       return toLedgerTransaction(row);
     } catch (error) {
-      // Two requests with the same key but different accounts do not wait
-      // for each other's locks; the unique index stops the second insert.
+      // Two requests with one key that did not queue on the same lock: the
+      // unique index lets the first insert through and stops the second.
       if (isUniqueViolation(error)) {
         const existing = await this.prisma.transaction.findUnique({
           where: { idempotencyKey: posting.idempotencyKey },
@@ -94,7 +103,7 @@ export class LedgerService {
           return toLedgerTransaction(replay(existing, posting));
         }
       }
-      if (sqlState(error) === LOCK_NOT_AVAILABLE) {
+      if (isRetryable(error)) {
         throw new WalletError(
           'ACCOUNT_BUSY',
           'The account is busy with other operations, retry with the same idempotencyKey',
@@ -107,23 +116,39 @@ export class LedgerService {
   /**
    * Runs inside one database transaction (READ COMMITTED).
    *
-   * The account rows are locked with SELECT ... FOR UPDATE before anything is
-   * read. A concurrent mutation of the same account, from this replica or
-   * the other one, waits on that row lock until this transaction commits,
-   * and then reads the funds again, including what this one wrote. Locks are
-   * taken in ascending id order, so A->B and B->A transfers cannot deadlock.
+   * The debited account row is locked (SELECT ... FOR NO KEY UPDATE) before
+   * its funds are read. A concurrent debit of the same account, from this
+   * replica or the other one, waits on that row lock until this transaction
+   * commits, and then reads the funds again, including what this one wrote.
+   *
+   * Only the debited account is locked, because only there is a balance
+   * checked. A credit cannot overdraw anything, so payments into one busy
+   * account do not queue behind each other: the foreign-key check takes a
+   * KEY SHARE lock on the credited row, which does not conflict with
+   * NO KEY UPDATE. With one row lock per transaction there is no lock order
+   * to get wrong, so A->B and B->A transfers cannot deadlock.
    */
   private async postLocked(
     tx: Prisma.TransactionClient,
     posting: Posting,
   ): Promise<Transaction> {
-    await tx.$queryRaw`SELECT set_config('lock_timeout', '5s', true)`;
+    // Bound every wait, so a stuck request fails fast with ACCOUNT_BUSY and
+    // a replica that hangs mid-transaction cannot hold the lock for long.
+    await tx.$queryRaw`
+      SELECT set_config('lock_timeout', '5s', true),
+             set_config('statement_timeout', '10s', true),
+             set_config('idle_in_transaction_session_timeout', '10s', true)`;
+
+    if (posting.from !== null) {
+      await tx.$queryRaw`
+        SELECT id FROM accounts WHERE id = ${posting.from} FOR NO KEY UPDATE`;
+    }
 
     const ids = [posting.from, posting.to]
       .filter((id): id is number => id !== null)
       .sort((a, b) => a - b);
     const accounts = await tx.$queryRaw<{ id: number; currency: string }[]>`
-      SELECT id, currency FROM accounts WHERE id = ANY(${ids}::int[]) ORDER BY id FOR UPDATE`;
+      SELECT id, currency FROM accounts WHERE id = ANY(${ids}::int[]) ORDER BY id`;
 
     const missing = ids.find((id) => !accounts.some((a) => a.id === id));
     if (missing !== undefined) {
@@ -139,8 +164,9 @@ export class LedgerService {
       );
     }
 
-    // Checked under the lock: a retry that raced with the original request
-    // sees the original's committed row here.
+    // A retry of a debit waits on the lock above and sees the original's
+    // committed row here. Retries that do not wait (deposits, or one key on
+    // different accounts) are stopped by the unique index; see post().
     const existing = await tx.transaction.findUnique({
       where: { idempotencyKey: posting.idempotencyKey },
     });
@@ -200,6 +226,18 @@ function isUniqueViolation(error: unknown): boolean {
   return (
     error instanceof Prisma.PrismaClientKnownRequestError &&
     error.code === 'P2002'
+  );
+}
+
+/** The request may succeed if repeated: it waited too long, nothing was written. */
+function isRetryable(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
+    return false;
+  }
+  const state = sqlState(error);
+  return (
+    RETRYABLE_PRISMA_CODES.has(error.code) ||
+    (state !== undefined && RETRYABLE_SQL_STATES.has(state))
   );
 }
 
